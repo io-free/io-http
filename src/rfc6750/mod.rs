@@ -8,6 +8,6 @@
 //! via [`io-oauth`]).
 //!
 //! [RFC 6750]: https://www.rfc-editor.org/rfc/rfc6750
-//! [`io-oauth`]: https://github.com/pimalaya/io-oauth
+//! [`io-oauth`]: https://github.com/io-free/io-oauth
 
 pub mod bearer;

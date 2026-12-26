@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING**: `rfc7617::basic::HttpAuthBasic::new` takes the password as a `SecretString` and returns a `Result`, refusing a username holding a colon with the new `HttpAuthBasicError::UsernameColon` (RFC 7617 §2). The `user:password` pair is wiped once encoded, and the new `authorization_len` and `write_authorization` write the value into a buffer sized beforehand. `HttpAuthBasic::new("user", "pass")` becomes `HttpAuthBasic::new("user", SecretString::from("pass"))?`.
 - `rfc9112::read_headers::Http11HeadersReadError` derives `Clone`.
 
-- **BREAKING**: Ported the coroutines onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking io-free's network reads and writes that a host answers, in place of `HttpCoroutine::resume` with the bytes read and the `HttpYield`/`HttpSendYield` yields: `Http11Send::new(request)` is `rfc9112::send::http11_send(io, handle, &request, opts)`, `Http10Send` is `rfc1945::send::http10_send`, `Http11HeadersRead` is `rfc9112::read_headers::http11_headers_read`, `Http11ChunksRead` is `rfc9112::chunk::http11_chunks_read` (limits in `Http11ChunksReadOptions`), and `Http11ChunksReadStream` keeps its name with an `async fn next`. The limits of an exchange moved to `rfc9110::send::HttpSendOptions`; the errors keep their names and gain a `Net` variant for host failures.
+- **BREAKING**: Ported the coroutines onto [io-free](https://github.com/io-free/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking io-free's network reads and writes that a host answers, in place of `HttpCoroutine::resume` with the bytes read and the `HttpYield`/`HttpSendYield` yields: `Http11Send::new(request)` is `rfc9112::send::http11_send(io, handle, &request, opts)`, `Http10Send` is `rfc1945::send::http10_send`, `Http11HeadersRead` is `rfc9112::read_headers::http11_headers_read`, `Http11ChunksRead` is `rfc9112::chunk::http11_chunks_read` (limits in `Http11ChunksReadOptions`), and `Http11ChunksReadStream` keeps its name with an `async fn next`. The limits of an exchange moved to `rfc9110::send::HttpSendOptions`; the errors keep their names and gain a `Net` variant for host failures.
 - **BREAKING**: Responses are framed in the host's read buffer: the body moves out as it is read, copied once, and the bytes past a response stay in the buffer for the next coroutine on the stream. The `remaining` fields of `HttpSendOutput` and `Http11HeadersReadOutput` are gone, and so is `Http11ChunksReadOutput`.
 - **BREAKING**: A redirect is returned as its 3xx response, never yielded: `HttpSendYield::WantsRedirect` is gone, and `rfc9110::send::HttpRedirect::from_response` gives the target and whether it stays on the same origin. Only a 301, 302, 303, 307 or 308 redirects: a 300, 304 or 305 carrying a location no longer does.
 - **BREAKING**: `Http11ChunksReadStream::next` gives the chunk data as it comes, a whole chunk when it is there, else the part read so far, so that no chunk needs to fit the read buffer; only the last byte of a chunk waits for its CRLF.
@@ -440,17 +440,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Init HTTP 1.1 module with send coroutine
 
-[unreleased]: https://github.com/pimalaya/io-http/compare/v0.9.0..HEAD
-[0.9.0]: https://github.com/pimalaya/io-http/compare/v0.8.0..v0.9.0
-[0.8.0]: https://github.com/pimalaya/io-http/compare/v0.7.0..v0.8.0
-[0.7.0]: https://github.com/pimalaya/io-http/compare/v0.6.0..v0.7.0
-[0.6.0]: https://github.com/pimalaya/io-http/compare/v0.5.0..v0.6.0
-[0.5.0]: https://github.com/pimalaya/io-http/compare/v0.4.0..v0.5.0
-[0.4.0]: https://github.com/pimalaya/io-http/compare/v0.3.0..v0.4.0
-[0.3.0]: https://github.com/pimalaya/io-http/compare/v0.2.0..v0.3.0
-[0.2.0]: https://github.com/pimalaya/io-http/compare/v0.1.1..v0.2.0
-[0.1.1]: https://github.com/pimalaya/io-http/compare/v0.1.0..v0.1.1
-[0.1.0]: https://github.com/pimalaya/io-http/compare/v0.0.3..v0.1.0
-[0.0.3]: https://github.com/pimalaya/io-http/compare/v0.0.2..v0.0.3
-[0.0.2]: https://github.com/pimalaya/io-http/compare/v0.0.1..v0.0.2
-[0.0.1]: https://github.com/pimalaya/io-http/compare/root..v0.0.1
+[unreleased]: https://github.com/io-free/io-http/compare/v0.9.0..HEAD
+[0.9.0]: https://github.com/io-free/io-http/compare/v0.8.0..v0.9.0
+[0.8.0]: https://github.com/io-free/io-http/compare/v0.7.0..v0.8.0
+[0.7.0]: https://github.com/io-free/io-http/compare/v0.6.0..v0.7.0
+[0.6.0]: https://github.com/io-free/io-http/compare/v0.5.0..v0.6.0
+[0.5.0]: https://github.com/io-free/io-http/compare/v0.4.0..v0.5.0
+[0.4.0]: https://github.com/io-free/io-http/compare/v0.3.0..v0.4.0
+[0.3.0]: https://github.com/io-free/io-http/compare/v0.2.0..v0.3.0
+[0.2.0]: https://github.com/io-free/io-http/compare/v0.1.1..v0.2.0
+[0.1.1]: https://github.com/io-free/io-http/compare/v0.1.0..v0.1.1
+[0.1.0]: https://github.com/io-free/io-http/compare/v0.0.3..v0.1.0
+[0.0.3]: https://github.com/io-free/io-http/compare/v0.0.2..v0.0.3
+[0.0.2]: https://github.com/io-free/io-http/compare/v0.0.1..v0.0.2
+[0.0.1]: https://github.com/io-free/io-http/compare/root..v0.0.1
