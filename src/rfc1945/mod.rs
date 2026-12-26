@@ -1,3 +1,5 @@
+//! # HTTP/1.0
+//!
 //! HTTP/1.0 message syntax ([RFC 1945]).
 //!
 //! I/O-free coroutines implementing the HTTP/1.0 wire protocol: no sockets, no
@@ -11,6 +13,8 @@
 //!
 //! [RFC 1945]: https://www.rfc-editor.org/rfc/rfc1945
 
+#[cfg(feature = "url")]
+#[cfg_attr(docsrs, doc(cfg(feature = "url")))]
 pub mod request;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

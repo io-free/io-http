@@ -1,11 +1,13 @@
-//! I/O-free coroutine decoding a W3C [Server-Sent Events] stream.
+//! # Server-Sent Events frames
+//!
+//! I/O-free parser decoding a W3C [Server-Sent Events] stream.
 //! Line-oriented: the parser never completes on its own, it fails once
 //! a line or an event exceeds its limit, and the caller stops when the
 //! body stream closes.
 //!
 //! [Server-Sent Events]: https://html.spec.whatwg.org/multipage/server-sent-events.html
 
-use core::{convert::Infallible, mem, str};
+use core::{error::Error, fmt, mem, str};
 
 use alloc::{
     string::{String, ToString},
@@ -13,13 +15,9 @@ use alloc::{
 };
 
 use log::trace;
-use thiserror::Error;
+use memchr::{memchr, memchr2};
 
-use crate::{
-    coroutine::*,
-    rfc9110::chars::{CR, LF},
-    scan::position,
-};
+use crate::rfc9110::chars::{CR, LF};
 
 /// Default value of [`SseFrameParser::max_line_len`]: 64 KiB.
 pub const SSE_DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
@@ -31,15 +29,24 @@ pub const SSE_DEFAULT_MAX_EVENT_LEN: usize = 1024 * 1024;
 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// Failure causes of the Server-Sent Events frame parser.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SseFrameParserError {
     /// A line exceeds [`SseFrameParser::max_line_len`].
-    #[error("SSE parse frame failed: line exceeds {0} bytes")]
     LineTooLarge(usize),
     /// The data of an event exceeds [`SseFrameParser::max_event_len`].
-    #[error("SSE parse frame failed: event exceeds {0} bytes")]
     EventTooLarge(usize),
 }
+
+impl fmt::Display for SseFrameParserError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LineTooLarge(n) => write!(f, "SSE parse frame failed: line exceeds {n} bytes"),
+            Self::EventTooLarge(n) => write!(f, "SSE parse frame failed: event exceeds {n} bytes"),
+        }
+    }
+}
+
+impl Error for SseFrameParserError {}
 
 /// One dispatched Server-Sent Event. `event` is `None` when the
 /// `event:` field was absent; `data` has the trailing newline stripped.
@@ -53,16 +60,6 @@ pub struct SseFrame {
     pub id: Option<String>,
     /// The reconnection delay in milliseconds, when the stream set one.
     pub retry: Option<u64>,
-}
-
-/// Per-step yield emitted by [`SseFrameParser`].
-#[derive(Debug)]
-pub enum SseFrameParserYield {
-    /// One dispatched event.
-    Frame(SseFrame),
-    /// The parser wants more body bytes handed back on the next
-    /// resume.
-    WantsBytes,
 }
 
 /// I/O-free Server-Sent Events frame parser.
@@ -89,23 +86,6 @@ pub struct SseFrameParser {
     retry: Option<u64>,
 }
 
-impl Default for SseFrameParser {
-    fn default() -> Self {
-        Self {
-            max_line_len: SSE_DEFAULT_MAX_LINE_LEN,
-            max_event_len: SSE_DEFAULT_MAX_EVENT_LEN,
-            buf: Vec::new(),
-            start: 0,
-            scanned: 0,
-            bom_checked: false,
-            event: None,
-            data: String::new(),
-            last_event_id: None,
-            retry: None,
-        }
-    }
-}
-
 impl SseFrameParser {
     /// Last-event-id seen so far; persists across dispatched frames so a
     /// reconnecting caller can resume via the `Last-Event-ID` header.
@@ -121,7 +101,7 @@ impl SseFrameParser {
         let rest = &self.buf[self.start..];
         let from = self.scanned;
 
-        let Some(eol) = position(&rest[from..], |b| (b == CR) | (b == LF)) else {
+        let Some(eol) = memchr2(CR, LF, &rest[from..]) else {
             self.scanned = rest.len();
             return None;
         };
@@ -143,20 +123,22 @@ impl SseFrameParser {
     }
 }
 
-impl HttpCoroutine for SseFrameParser {
-    type Yield = SseFrameParserYield;
-    type Return = Result<Infallible, SseFrameParserError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> HttpCoroutineState<Self::Yield, Self::Return> {
-        if let Some(data) = arg {
-            if self.start > 0 {
-                self.buf.drain(..self.start);
-                self.start = 0;
-            }
-
-            self.buf.extend_from_slice(data);
+impl SseFrameParser {
+    /// Appends body bytes, for [`Self::next_frame`] to parse.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.start = 0;
         }
 
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next event the bytes fed so far hold, `None` until more come.
+    ///
+    /// A line or an event over its limit fails, again at each call: the
+    /// stream cannot go on past it.
+    pub fn next_frame(&mut self) -> Result<Option<SseFrame>, SseFrameParserError> {
         if !self.bom_checked {
             let head = &self.buf[self.start..];
             let n = head.len().min(BOM.len());
@@ -167,7 +149,7 @@ impl HttpCoroutine for SseFrameParser {
                 self.start += n;
                 self.bom_checked = true;
             } else {
-                return HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes);
+                return Ok(None);
             }
         }
 
@@ -175,15 +157,15 @@ impl HttpCoroutine for SseFrameParser {
             let Some((len, consumed)) = self.next_line() else {
                 if self.scanned > self.max_line_len {
                     let err = SseFrameParserError::LineTooLarge(self.max_line_len);
-                    return HttpCoroutineState::Complete(Err(err));
+                    return Err(err);
                 }
 
-                return HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes);
+                return Ok(None);
             };
 
             if len > self.max_line_len {
                 let err = SseFrameParserError::LineTooLarge(self.max_line_len);
-                return HttpCoroutineState::Complete(Err(err));
+                return Err(err);
             }
 
             let line = &self.buf[self.start..self.start + len];
@@ -204,7 +186,7 @@ impl HttpCoroutine for SseFrameParser {
                     id: self.last_event_id.clone(),
                     retry: self.retry.take(),
                 };
-                return HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame));
+                return Ok(Some(frame));
             }
 
             if line[0] == b':' {
@@ -225,11 +207,10 @@ impl HttpCoroutine for SseFrameParser {
                 "event" => self.event = Some(value.to_string()),
                 "data" => {
                     if self.data.len() + value.len() > self.max_event_len {
-                        // NOTE: rewinds the line, a later resume fails again
                         self.start -= consumed;
 
                         let err = SseFrameParserError::EventTooLarge(self.max_event_len);
-                        return HttpCoroutineState::Complete(Err(err));
+                        return Err(err);
                     }
 
                     self.data.push_str(value);
@@ -251,10 +232,27 @@ impl HttpCoroutine for SseFrameParser {
     }
 }
 
+impl Default for SseFrameParser {
+    fn default() -> Self {
+        Self {
+            max_line_len: SSE_DEFAULT_MAX_LINE_LEN,
+            max_event_len: SSE_DEFAULT_MAX_EVENT_LEN,
+            buf: Vec::new(),
+            start: 0,
+            scanned: 0,
+            bom_checked: false,
+            event: None,
+            data: String::new(),
+            last_event_id: None,
+            retry: None,
+        }
+    }
+}
+
 /// Splits a non-empty SSE line on the first `:`; a single leading SP
 /// in the value is stripped per spec.
 fn split_field(line: &[u8]) -> (&[u8], &[u8]) {
-    match position(line, |b| b == b':') {
+    match memchr(b':', line) {
         None => (line, &[]),
         Some(colon) => {
             let name = &line[..colon];
@@ -269,9 +267,21 @@ fn split_field(line: &[u8]) -> (&[u8], &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
     use crate::sse::frame::*;
+
+    /// Feeds `arg`, when some, then parses the next event.
+    fn step(
+        parser: &mut SseFrameParser,
+        arg: Option<&[u8]>,
+    ) -> Result<Option<SseFrame>, SseFrameParserError> {
+        if let Some(bytes) = arg {
+            parser.feed(bytes);
+        }
+
+        parser.next_frame()
+    }
 
     fn collect(stream: &[u8]) -> Vec<SseFrame> {
         collect_slices(&[stream])
@@ -285,12 +295,10 @@ mod tests {
             let mut arg = Some(*slice);
 
             loop {
-                match parser.resume(arg.take()) {
-                    HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) => {
-                        frames.push(frame)
-                    }
-                    HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => break,
-                    HttpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+                match step(&mut parser, arg.take()) {
+                    Ok(Some(frame)) => frames.push(frame),
+                    Ok(None) => break,
+                    Err(err) => panic!("{err}"),
                 }
             }
         }
@@ -299,15 +307,13 @@ mod tests {
     }
 
     /// The error a step completed with, `None` when it wants bytes.
-    fn end(
-        state: HttpCoroutineState<SseFrameParserYield, Result<Infallible, SseFrameParserError>>,
-    ) -> Option<SseFrameParserError> {
+    fn end(state: Result<Option<SseFrame>, SseFrameParserError>) -> Option<SseFrameParserError> {
         match state {
-            HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => None,
-            HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) => {
+            Ok(None) => None,
+            Ok(Some(frame)) => {
                 panic!("got {frame:?}")
             }
-            HttpCoroutineState::Complete(Err(err)) => Some(err),
+            Err(err) => Some(err),
         }
     }
 
@@ -370,12 +376,10 @@ mod tests {
         let mut frames = Vec::new();
 
         loop {
-            match parser.resume(arg.take()) {
-                HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) => {
-                    frames.push(frame)
-                }
-                HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => break,
-                HttpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+            match step(&mut parser, arg.take()) {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => break,
+                Err(err) => panic!("{err}"),
             }
         }
 
@@ -390,12 +394,12 @@ mod tests {
         let stream = b"id: bad\0\ndata: x\n\n";
         let arg: Option<&[u8]> = Some(stream);
 
-        match parser.resume(arg) {
-            HttpCoroutineState::Yielded(SseFrameParserYield::Frame(_)) => {}
-            HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => {
+        match step(&mut parser, arg) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
                 unreachable!("wants bytes");
             }
-            HttpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+            Err(err) => panic!("{err}"),
         }
 
         assert_eq!(parser.last_event_id(), None);
@@ -450,19 +454,19 @@ mod tests {
         let mut frames = Vec::new();
 
         loop {
-            match parser.resume(arg.take()) {
-                HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) => {
+            match step(&mut parser, arg.take()) {
+                Ok(Some(frame)) => {
                     frames.push(frame);
                     break;
                 }
-                HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => {
+                Ok(None) => {
                     if arg.is_none() {
                         arg = Some(b"lo\n\n");
                     } else {
                         break;
                     }
                 }
-                HttpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+                Err(err) => panic!("{err}"),
             }
         }
 
@@ -485,7 +489,7 @@ mod tests {
         let line = vec![b'a'; SSE_DEFAULT_MAX_LINE_LEN + 1];
         let err = SseFrameParserError::LineTooLarge(SSE_DEFAULT_MAX_LINE_LEN);
 
-        let state = parser.resume(Some(&line));
+        let state = step(&mut parser, Some(&line));
         assert_eq!(end(state), Some(err));
     }
 
@@ -495,7 +499,7 @@ mod tests {
         let lines = b"data: 0123456789abcdef\n".repeat(64 * 1024 + 1);
         let err = SseFrameParserError::EventTooLarge(SSE_DEFAULT_MAX_EVENT_LEN);
 
-        let state = parser.resume(Some(&lines));
+        let state = step(&mut parser, Some(&lines));
         assert_eq!(end(state), Some(err));
     }
 
@@ -503,14 +507,14 @@ mod tests {
     fn line_at_limit_passes() {
         let mut parser = SseFrameParser {
             max_line_len: 8,
-            ..Default::default()
+            ..SseFrameParser::default()
         };
 
-        let state = parser.resume(Some(b"data: ab\r"));
+        let state = step(&mut parser, Some(b"data: ab\r"));
         assert_eq!(end(state), None);
 
-        let state = parser.resume(Some(b"\n\n"));
-        let HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) = state else {
+        let state = step(&mut parser, Some(b"\n\n"));
+        let Ok(Some(frame)) = state else {
             panic!("got {state:?}");
         };
         assert_eq!(frame.data, "ab");
@@ -523,27 +527,27 @@ mod tests {
 
         let mut parser = SseFrameParser {
             max_line_len: 8,
-            ..Default::default()
+            ..SseFrameParser::default()
         };
-        assert_eq!(end(parser.resume(Some(stream))), err);
+        assert_eq!(end(step(&mut parser, Some(stream))), err);
 
         let mut parser = SseFrameParser {
             max_line_len: 8,
-            ..Default::default()
+            ..SseFrameParser::default()
         };
-        assert_eq!(end(parser.resume(Some(&stream[..8]))), None);
-        assert_eq!(end(parser.resume(Some(&stream[8..9]))), err);
+        assert_eq!(end(step(&mut parser, Some(&stream[..8]))), None);
+        assert_eq!(end(step(&mut parser, Some(&stream[8..9]))), err);
     }
 
     #[test]
     fn event_at_limit_passes() {
         let mut parser = SseFrameParser {
             max_event_len: 5,
-            ..Default::default()
+            ..SseFrameParser::default()
         };
 
-        let state = parser.resume(Some(b"data: ab\ndata: cd\n\n"));
-        let HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) = state else {
+        let state = step(&mut parser, Some(b"data: ab\ndata: cd\n\n"));
+        let Ok(Some(frame)) = state else {
             panic!("got {state:?}");
         };
         assert_eq!(frame.data, "ab\ncd");
@@ -553,13 +557,13 @@ mod tests {
     fn event_over_limit_errors_again_on_resume() {
         let mut parser = SseFrameParser {
             max_event_len: 5,
-            ..Default::default()
+            ..SseFrameParser::default()
         };
 
-        let state = parser.resume(Some(b"data: ab\ndata: cde\n\n"));
+        let state = step(&mut parser, Some(b"data: ab\ndata: cde\n\n"));
         assert_eq!(end(state), Some(SseFrameParserError::EventTooLarge(5)));
 
-        let state = parser.resume(Some(b"data: f\n\n"));
+        let state = step(&mut parser, Some(b"data: f\n\n"));
         assert_eq!(end(state), Some(SseFrameParserError::EventTooLarge(5)));
     }
 
@@ -567,10 +571,10 @@ mod tests {
     fn empty_data_lines_over_limit_errors() {
         let mut parser = SseFrameParser {
             max_event_len: 2,
-            ..Default::default()
+            ..SseFrameParser::default()
         };
 
-        let state = parser.resume(Some(b"data\ndata\ndata\ndata\n"));
+        let state = step(&mut parser, Some(b"data\ndata\ndata\ndata\n"));
         assert_eq!(end(state), Some(SseFrameParserError::EventTooLarge(2)));
     }
 

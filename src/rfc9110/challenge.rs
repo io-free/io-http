@@ -1,3 +1,5 @@
+//! # Authentication challenges
+//!
 //! HTTP authentication challenges ([RFC 9110 §11.6.1]).
 //!
 //! Parses `WWW-Authenticate` (and `Proxy-Authenticate`) header values
@@ -169,7 +171,6 @@ fn unquote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-
     use crate::rfc9110::challenge::HttpChallenge;
 
     #[test]

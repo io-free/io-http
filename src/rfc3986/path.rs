@@ -1,22 +1,69 @@
+//! # URL path segments
+//!
 //! URL building from path segments ([RFC 3986 §3.3]).
 //!
 //! [RFC 3986 §3.3]: https://www.rfc-editor.org/rfc/rfc3986#section-3.3
 
+use core::{error::Error, fmt};
+
 use alloc::string::{String, ToString};
 
-use thiserror::Error;
 use url::{ParseError, Url};
 
+use crate::rfc3986::redact::HttpUrlLog;
+
 /// Failure causes when building a URL from path segments.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+///
+/// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show an
+/// invalid base URL as [`HttpUrlLog`] does: the base may hold a password.
+#[derive(Clone, Eq, PartialEq)]
 pub enum HttpUrlBuildError {
     /// The base URL does not parse, or cannot hold a path.
-    #[error("HTTP build URL failed: invalid base URL `{1}`")]
-    InvalidBaseUrl(#[source] ParseError, String),
+    InvalidBaseUrl(ParseError, String),
     /// A segment is empty, a dot segment, or holds a tab or a line
     /// break.
-    #[error("HTTP build URL failed: invalid path segment {0:?}")]
     InvalidSegment(String),
+}
+
+impl fmt::Display for HttpUrlBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBaseUrl(_, base) => {
+                write!(
+                    f,
+                    "HTTP build URL failed: invalid base URL `{}`",
+                    HttpUrlLog(base)
+                )
+            }
+            Self::InvalidSegment(segment) => {
+                write!(f, "HTTP build URL failed: invalid path segment {segment:?}")
+            }
+        }
+    }
+}
+
+impl Error for HttpUrlBuildError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidBaseUrl(err, _) => Some(err),
+            Self::InvalidSegment(_) => None,
+        }
+    }
+}
+
+impl fmt::Debug for HttpUrlBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBaseUrl(err, base) => f
+                .debug_tuple("InvalidBaseUrl")
+                .field(err)
+                .field(&HttpUrlLog(base))
+                .finish(),
+            Self::InvalidSegment(segment) => {
+                f.debug_tuple("InvalidSegment").field(segment).finish()
+            }
+        }
+    }
 }
 
 /// Builds a URL from a base and the path segments to append to it.
@@ -58,8 +105,10 @@ pub fn http_url_build(
     Ok(url)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "url"))]
 mod tests {
+    use alloc::format;
+
     use crate::rfc3986::path::*;
 
     const BASE: &str = "https://example.com/api/v1";
@@ -108,7 +157,7 @@ mod tests {
             ),
         ] {
             let url = http_url_build(BASE, ["lists", segment, "tasks"]).unwrap();
-            let expected = alloc::format!("{BASE}/lists/{encoded}/tasks");
+            let expected = format!("{BASE}/lists/{encoded}/tasks");
             assert_eq!(url.as_str(), expected, "segment {segment:?}");
         }
     }
@@ -127,5 +176,20 @@ mod tests {
             let err = http_url_build(base, ["lists"]).unwrap_err();
             assert!(matches!(err, HttpUrlBuildError::InvalidBaseUrl(_, b) if b == base));
         }
+    }
+
+    /// A base URL that does not parse may still hold a password: its error
+    /// prints it redacted.
+    #[test]
+    fn invalid_base_url_error_hides_its_password() {
+        let base = "https://alice:hunter2@exa mple.com/";
+        let err = http_url_build(base, ["lists"]).unwrap_err();
+
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+
+        assert!(!display.contains("hunter2"), "{display}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(matches!(err, HttpUrlBuildError::InvalidBaseUrl(_, b) if b == base));
     }
 }

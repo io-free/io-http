@@ -1,16 +1,23 @@
+//! # Logs
+//!
 //! Tests for what the crate logs: no credential reaches a log line.
 
 #![cfg(feature = "client")]
 
+mod scripted;
+
 use std::sync::Mutex;
 
+use io_free::io::Io;
 use io_http::{
-    coroutine::*,
-    rfc9110::{request::HttpRequest, send::*},
-    rfc9112::send::Http11Send,
+    rfc9110::{request::HttpRequest, send::HttpSendOptions},
+    rfc9112::send::http11_send,
 };
-use log::{LevelFilter, Log, Metadata, Record};
+use io_net::Net;
+use log::{LevelFilter, Log, Metadata, Record, set_logger, set_max_level};
 use url::Url;
+
+use crate::scripted::{HANDLE, exchange};
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -30,8 +37,8 @@ impl Log for Capture {
 
 #[test]
 fn no_credential_in_logs() {
-    log::set_logger(&Capture).unwrap();
-    log::set_max_level(LevelFilter::Trace);
+    set_logger(&Capture).unwrap();
+    set_max_level(LevelFilter::Trace);
 
     let url = "http://user:URLPASSWORD@example.com/path?token=QUERYSECRET&page=2";
     let request = HttpRequest::get(Url::parse(url).unwrap())
@@ -40,20 +47,15 @@ fn no_credential_in_logs() {
 
     let response = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=COOKIESECRET\r\nWWW-Authenticate: Basic realm=\"REALMSECRET\"\r\nContent-Length: 2\r\n\r\nok";
 
-    let mut send = Http11Send::new(request);
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match send.resume(arg.take()) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(_)) => {}
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => arg = Some(response),
-            HttpCoroutineState::Complete(Ok(_)) => break,
-            other => panic!("unexpected result: {other:?}"),
-        }
-    }
+    let send = http11_send(
+        Io::<Net>::new(),
+        HANDLE,
+        &request,
+        HttpSendOptions::default(),
+    );
+    exchange(send, &[response]).output.unwrap();
 
     let lines = LINES.lock().unwrap().join("\n");
-
     for secret in [
         "URLPASSWORD",
         "QUERYSECRET",

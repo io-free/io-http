@@ -1,3 +1,5 @@
+//! # Status codes
+//!
 //! HTTP status code ([RFC 9110 §15]).
 //!
 //! [RFC 9110 §15]: https://www.rfc-editor.org/rfc/rfc9110#section-15

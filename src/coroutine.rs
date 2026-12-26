@@ -1,58 +1,879 @@
-//! Generator-shape coroutine driver mirroring `core::ops::Coroutine`:
-//! `Yield` associated type for intermediate progress, `Return` for
-//! terminal output, and a two-variant [`HttpCoroutineState`]
-//! (`Yielded` / `Complete`).
+//! # HTTP requests
+//!
+//! The HTTP side of the coroutine core: the exchange request API crates
+//! bind, the streaming requests, and the vocabulary holding them.
+//!
+//! The core itself (vocabularies, driver, pump, buffers, layers) lives in
+//! [io-free](io_free), the network requests in [io-net](io_net). A
+//! coroutine of an API crate (JMAP, WebDAV, Graph and the others) asks
+//! [`HttpSend`], and [`HttpRedirectDecide`] where a redirect belongs to its
+//! protocol: the request and the [`NetProfile`] it connects with go up, an
+//! owned response comes back. Who answers it is the application's choice:
+//!
+//! - an application whose vocabulary holds only io-net's network group
+//!   runs the API coroutine over [`Http`] inside
+//!   [`http_layer`](crate::layer::http_layer), which answers each
+//!   [`HttpSend`] over the network requests, one connection per origin;
+//! - a host with an HTTP stack of its own (a mobile platform's, say)
+//!   answers [`HttpSend`] itself, in its own match.
+//!
+//! A coroutine asks its exchanges with the default [`NetProfile`]: the
+//! host stamps the profile of the backend whose coroutine it runs, with
+//! [`HttpYield::set_profile`], before answering. A host serving one
+//! backend on profile 0 has nothing to stamp.
+//!
+//! A redirect comes back as its 3xx response: neither the layer nor the
+//! exchange follows it, and a host never does. Where a redirect belongs
+//! to the protocol (a well-known URI, a session discovery), the coroutine
+//! asks [`HttpRedirectDecide`] through [`http_redirect_follow`]: it
+//! proposes a [`HttpRedirectDecision`], the host decides, and the
+//! coroutine alone builds the next request. The layer replies the
+//! proposal, so a host leaving the request to it sees no change.
+//!
+//! A body too large to hold, or one that never ends (server-sent events),
+//! streams instead: [`HttpStreamOpen`] sends the request and gives the
+//! head, each [`HttpStreamRead`] the next piece of the body as it came,
+//! and [`HttpStreamClose`] ends the stream early. A stream is read to its
+//! end or closed: until then its connection stays busy.
+//!
+//! Every request here replies an owned value, so a layer passes it one
+//! level down as it is ([`Forward`], through [`forward::owned`]), and a
+//! host fails an exchange or a stream request with a network error
+//! ([`Fallible`], its error a [`NetError`]). A redirect to decide cannot
+//! fail: the host answers it with a decision.
+//!
+//! A host answering [`HttpSend`] itself matches it in its own loop:
+//!
+//! ```rust
+//! use std::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBufferNone,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_http::{
+//!     coroutine::{
+//!         Http, HttpOutput, HttpSendError, HttpSendParams, HttpYield,
+//!         http_send,
+//!     },
+//!     rfc9110::{
+//!         request::HttpRequest, response::HttpResponse,
+//!         status::HttpStatusCode,
+//!     },
+//! };
+//! use url::Url;
+//!
+//! /// The platform's own HTTP stack.
+//! fn platform_send(
+//!     params: HttpSendParams,
+//! ) -> Result<HttpResponse, HttpSendError> {
+//!     Ok(HttpResponse {
+//!         status: HttpStatusCode(200),
+//!         version: "HTTP/1.1".into(),
+//!         headers: Vec::new(),
+//!         body: format!("sent to {}", params.request.url).into_bytes(),
+//!     })
+//! }
+//!
+//! let url = Url::parse("https://example.com/").unwrap();
+//! let params = HttpSendParams::new(HttpRequest::get(url));
+//! let coroutine = pin!(http_send(Io::<Http>::new(), params));
+//! let mut pump =
+//!     Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+//!
+//! let response = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request: HttpYield::Send(params),
+//!             answer,
+//!         } => answer.reply(HttpOutput::Send(platform_send(params))),
+//!         PumpState::Yielded { .. } => unreachable!("no stream asked"),
+//!         PumpState::Complete(response) => break response.unwrap(),
+//!     }
+//! };
+//!
+//! assert_eq!(response.body, b"sent to https://example.com/");
+//! ```
 
-use alloc::vec::Vec;
+use core::{error::Error, fmt, future::Future};
 
-/// State yielded by an [`HttpCoroutine::resume`] step.
+use alloc::{string::String, vec::Vec};
+
+use io_free::{
+    buffer::HostBuffers,
+    driver::Yielding,
+    forward::{self, Forward},
+    io::{AsIs, Io},
+    pump::Answer,
+    vocab,
+    vocab::{Fallible, Request, Yields},
+};
+use io_net::{NetError, connect::NetProfile};
+use log::{debug, trace};
+use url::Url;
+
+use crate::{
+    client::error::HttpClientError,
+    rfc3986::redact::{HttpUrlLog, UrlDebug},
+    rfc9110::{
+        headers::{HTTP_AUTHORIZATION, HTTP_COOKIE, HTTP_HOST},
+        request::HttpRequest,
+        response::HttpResponse,
+        send::{HTTP_DEFAULT_MAX_BODY_LEN, HttpRedirect},
+        status::HttpStatusCode,
+    },
+    rfc9112::send::Http11SendError,
+};
+
+/// The safe methods, essentially read-only: the only ones sent twice,
+/// whether [`http_redirect_follow`] asks about their redirect or the
+/// layer sends again a request lost with a reused connection, so that a
+/// change of the server's state is never sent again.
+///
+/// - `GET`, `HEAD`, `OPTIONS`, `TRACE`: RFC 9110 §9.2.1, "Of the request
+///   methods defined by this specification, the GET, HEAD, OPTIONS, and
+///   TRACE methods are defined to be safe."
+/// - `PROPFIND`: RFC 4918 §9.1, "This method is both safe and idempotent".
+/// - `REPORT`: RFC 3253 §3.6, whose postcondition `DAV:no-modification`
+///   reads "The REPORT method MUST NOT have changed the content or dead
+///   properties of any resource"; the method registry of RFC 7237 §3
+///   lists it safe.
+///
+/// Methods are case-sensitive (RFC 9110 §9.1): `propfind` is none of
+/// these.
+pub(crate) const HTTP_SAFE_METHODS: [&str; 6] =
+    ["GET", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "REPORT"];
+
+/// Why an exchange failed.
+///
+/// [`Self::Send`] is transparent: it shows its inner error's message and
+/// hands on its inner error's source.
 #[derive(Debug)]
-pub enum HttpCoroutineState<Y, R> {
-    /// Intermediate step: the coroutine needs the caller to perform
-    /// the carried I/O request before the next resume.
-    Yielded(Y),
-    /// Terminal step: the coroutine is done and carries its final
-    /// output or error.
-    Complete(R),
+pub enum HttpSendError {
+    /// The request URL carries a scheme other than `http` and `https`.
+    UrlUnsupportedScheme(String),
+    /// The request URL carries no host.
+    UrlMissingHost,
+    /// The connection could not be opened (the connect, or the TLS
+    /// handshake it runs): no byte of the request was written.
+    Connect(NetError),
+    /// The exchange failed, its connection closed.
+    Send(Http11SendError),
+    /// The connection or the host failed once the exchange started, or
+    /// the host interrupted it.
+    Net(NetError),
+    /// A streaming request named a stream the host does not hold, never
+    /// opened or already ended.
+    UnknownStream(HttpStream),
 }
 
-/// Standard-shape HTTP coroutine: own internal state, declare per-step
-/// `Yield`, return `Result<Output, Error>` on completion.
-pub trait HttpCoroutine {
-    /// The intermediate value emitted on every yielded step.
-    type Yield;
-    /// The terminal value emitted on completion.
-    type Return;
-
-    /// Advances one step. Pass [`None`] initially or after [`HttpYield::WantsWrite`];
-    /// pass `Some(data)` after [`HttpYield::WantsRead`]; pass `Some(&[])` for EOF.
-    fn resume(&mut self, arg: Option<&[u8]>) -> HttpCoroutineState<Self::Yield, Self::Return>;
+impl HttpSendError {
+    /// Whether the request was refused before it was sent: its URL names
+    /// an unsupported scheme or no host ([`UrlUnsupportedScheme`],
+    /// [`UrlMissingHost`]), its head cannot be serialised
+    /// ([`Http11SendError::InvalidRequest`]), or it names a stream the
+    /// host does not hold ([`UnknownStream`]). No connection was opened
+    /// for it and no byte of it was written: sent again as it is, it is
+    /// refused again.
+    ///
+    /// `false` for a failure of the exchange itself: the connection could
+    /// not be opened ([`Connect`]), failed once the exchange started
+    /// ([`Net`]), or the response could not be read (any other
+    /// [`Send`]).
+    ///
+    /// [`UrlUnsupportedScheme`]: Self::UrlUnsupportedScheme
+    /// [`UrlMissingHost`]: Self::UrlMissingHost
+    /// [`UnknownStream`]: Self::UnknownStream
+    /// [`Connect`]: Self::Connect
+    /// [`Net`]: Self::Net
+    /// [`Send`]: Self::Send
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::UrlUnsupportedScheme(_)
+                | Self::UrlMissingHost
+                | Self::UnknownStream(_)
+                | Self::Send(Http11SendError::InvalidRequest(_))
+        )
+    }
 }
 
-/// Standard I/O-only Yield; pick `type Yield = HttpYield` when the
-/// coroutine only reads or writes socket bytes.
-#[derive(Debug)]
-pub enum HttpYield {
-    /// The coroutine wants bytes read from the stream and handed back
-    /// on the next resume.
-    WantsRead,
-    /// The coroutine wants these bytes written to the stream.
-    WantsWrite(Vec<u8>),
-}
-
-/// Coroutine `?`: forwards `Yielded` (via `Into`), short-circuits on
-/// `Err` (via `Into`), evaluates to the inner `Ok` value.
-#[macro_export]
-macro_rules! http_try {
-    ($coroutine:expr, $arg:expr $(,)?) => {
-        match $crate::coroutine::HttpCoroutine::resume($coroutine, $arg) {
-            $crate::coroutine::HttpCoroutineState::Yielded(y) => {
-                return $crate::coroutine::HttpCoroutineState::Yielded(y.into());
+impl fmt::Display for HttpSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UrlUnsupportedScheme(scheme) => {
+                write!(f, "HTTP send failed: unsupported URL scheme `{scheme}`")
             }
-            $crate::coroutine::HttpCoroutineState::Complete(Err(err)) => {
-                return $crate::coroutine::HttpCoroutineState::Complete(Err(err.into()));
-            }
-            $crate::coroutine::HttpCoroutineState::Complete(Ok(value)) => value,
+            Self::UrlMissingHost => f.write_str("HTTP send failed: URL has no host"),
+            Self::Connect(_) => f.write_str("HTTP send failed: cannot connect"),
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::Net(_) => f.write_str("HTTP send failed"),
+            Self::UnknownStream(stream) => write!(f, "HTTP stream {stream:?} unknown"),
         }
+    }
+}
+
+impl Error for HttpSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Connect(err) => Some(err),
+            Self::Send(err) => err.source(),
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<Http11SendError> for HttpSendError {
+    fn from(err: Http11SendError) -> Self {
+        match err {
+            Http11SendError::Net(err) => Self::Net(err),
+            err => Self::Send(err),
+        }
+    }
+}
+
+/// What an exchange sends: the request, the network settings its
+/// connection opens with, and the bound on the response body.
+#[derive(Clone, Debug)]
+pub struct HttpSendParams {
+    /// The request; the scheme, host and port of its URL name the
+    /// origin it goes to.
+    pub request: HttpRequest,
+    /// The network settings (TLS, proxy) the connection opens with, as
+    /// the application numbers them.
+    pub profile: NetProfile,
+    /// Maximum size in bytes of the response body, of a streamed one
+    /// too. Defaults to [`HTTP_DEFAULT_MAX_BODY_LEN`].
+    pub max_body_len: usize,
+}
+
+impl HttpSendParams {
+    /// Sends `request` with the default profile and body bound.
+    pub fn new(request: HttpRequest) -> Self {
+        Self {
+            request,
+            profile: NetProfile::default(),
+            max_body_len: HTTP_DEFAULT_MAX_BODY_LEN,
+        }
+    }
+}
+
+/// The [`HttpSendError`] of an exchange that failed, found in `err` or
+/// its source chain: the connection could not be opened
+/// ([`HttpSendError::Connect`], no byte of the request written), was lost
+/// or interrupted once the exchange started ([`HttpSendError::Net`]), or
+/// the response could not be read ([`HttpSendError::Send`]). A caller
+/// tells a network failure, worth sending again later, from any other.
+///
+/// `None` when the chain holds no exchange error, and for a request
+/// refused before any byte of it was sent ([`HttpSendError::is_refused`]),
+/// which fails the same way when sent again. An [`HttpClientError`] met
+/// on the way answers with [`HttpClientError::http_send_error`].
+///
+/// The errors of the API crates call it from their own
+/// `http_send_error`. A transparent variant forwards `source` to the
+/// source of its inner error, skipping the inner error itself, so such a
+/// variant hands its inner error to the walk:
+///
+/// ```rust
+/// use core::{error::Error, fmt};
+///
+/// use io_http::coroutine::{HttpSendError, http_send_error};
+/// use io_net::NetError;
+///
+/// #[derive(Debug)]
+/// enum ApiError {
+///     Status(u16),
+///     Transport(Box<dyn Error + Send + Sync>),
+/// }
+///
+/// impl fmt::Display for ApiError {
+///     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         match self {
+///             Self::Status(status) => write!(f, "API status {status}"),
+///             Self::Transport(err) => fmt::Display::fmt(err, f),
+///         }
+///     }
+/// }
+///
+/// impl Error for ApiError {
+///     fn source(&self) -> Option<&(dyn Error + 'static)> {
+///         match self {
+///             Self::Status(_) => None,
+///             Self::Transport(err) => err.source(),
+///         }
+///     }
+/// }
+///
+/// impl ApiError {
+///     fn http_send_error(&self) -> Option<&HttpSendError> {
+///         match self {
+///             Self::Transport(err) => http_send_error(err.as_ref()),
+///             err => http_send_error(err),
+///         }
+///     }
+/// }
+///
+/// let lost = HttpSendError::Net(NetError::Eof);
+/// let err = ApiError::Transport(Box::new(lost));
+/// assert!(err.http_send_error().is_some());
+/// assert!(ApiError::Status(500).http_send_error().is_none());
+/// ```
+pub fn http_send_error<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a HttpSendError> {
+    let mut cur = Some(err);
+
+    while let Some(err) = cur {
+        if let Some(err) = err.downcast_ref::<HttpSendError>() {
+            return (!err.is_refused()).then_some(err);
+        }
+
+        if let Some(err) = err.downcast_ref::<HttpClientError>() {
+            return err.http_send_error();
+        }
+
+        cur = err.source();
+    }
+
+    None
+}
+
+/// Sends a request and receives its response, the body whole.
+pub enum HttpSend {}
+
+impl Request for HttpSend {
+    type Params = HttpSendParams;
+    type Output<'a> = Result<HttpResponse, HttpSendError>;
+}
+
+/// A stream, minted by the host when it opens one.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct HttpStream(
+    /// The host's own number for the stream.
+    pub u32,
+);
+
+/// The head of a streamed response, and the stream its body comes on.
+#[derive(Clone, Debug)]
+pub struct HttpStreamHead {
+    /// The stream to read the body from.
+    pub stream: HttpStream,
+    /// The response, its body empty.
+    pub response: HttpResponse,
+}
+
+/// Sends a request and receives the head of its response, the body left
+/// to [`HttpStreamRead`].
+///
+/// [`HttpSendParams::max_body_len`] bounds the whole body: an event
+/// stream meant to last asks [`usize::MAX`].
+pub enum HttpStreamOpen {}
+
+impl Request for HttpStreamOpen {
+    type Params = HttpSendParams;
+    type Output<'a> = Result<HttpStreamHead, HttpSendError>;
+}
+
+/// Reads the next piece of a streamed body, as it came; `None` once the
+/// body ended, the stream then closed.
+pub enum HttpStreamRead {}
+
+impl Request for HttpStreamRead {
+    type Params = HttpStream;
+    type Output<'a> = Result<Option<Vec<u8>>, HttpSendError>;
+}
+
+/// Ends a stream before its body did, dropping what is left of it.
+pub enum HttpStreamClose {}
+
+impl Request for HttpStreamClose {
+    type Params = HttpStream;
+    type Output<'a> = Result<(), HttpSendError>;
+}
+
+/// What a host decides about a redirect a coroutine may follow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpRedirectDecision {
+    /// The coroutine does not follow: the 3xx response is its answer.
+    Stop,
+    /// The coroutine follows, the next request carrying neither
+    /// `Authorization` nor `Cookie`.
+    FollowWithoutAuth,
+    /// The coroutine follows, the next request carrying the credentials
+    /// of the redirected one.
+    FollowWithAuth,
+}
+
+/// A redirect a coroutine may follow, and what the coroutine proposes.
+///
+/// Its [`Debug`](fmt::Debug) shows both URLs as [`HttpUrlLog`] does, their
+/// userinfo and query values redacted.
+#[derive(Clone)]
+pub struct HttpRedirectDecideParams {
+    /// The status of the redirect: 301, 302, 303, 307 or 308.
+    pub status: HttpStatusCode,
+    /// The method of the redirected request, a safe one: `GET`, `HEAD`,
+    /// `OPTIONS`, `TRACE`, `PROPFIND` or `REPORT`.
+    pub method: String,
+    /// The URL of the redirected request.
+    pub from: Url,
+    /// The redirect target, resolved against [`Self::from`].
+    pub to: Url,
+    /// Whether the target keeps the scheme, host and port of
+    /// [`Self::from`].
+    pub same_origin: bool,
+    /// The coroutine's own policy for this redirect.
+    pub proposed: HttpRedirectDecision,
+}
+
+impl fmt::Debug for HttpRedirectDecideParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRedirectDecideParams")
+            .field("status", &self.status)
+            .field("method", &self.method)
+            .field("from", &UrlDebug(&self.from))
+            .field("to", &UrlDebug(&self.to))
+            .field("same_origin", &self.same_origin)
+            .field("proposed", &self.proposed)
+            .finish()
+    }
+}
+
+/// Asks the host whether to follow a redirect, and how.
+///
+/// Only a coroutine for which a redirect belongs to the protocol asks it
+/// (a well-known URI, a session or metadata discovery), through
+/// [`http_redirect_follow`], and only for a safe method (`GET`, `HEAD`,
+/// `OPTIONS`, `TRACE`, the WebDAV `PROPFIND` and `REPORT`). The host
+/// answers it to decide (a user asked, a list of trusted origins read), or
+/// leaves it to the layer, which replies
+/// [`HttpRedirectDecideParams::proposed`]. Whatever the host answers, the
+/// coroutine keeps its own bound on the number of redirects it follows.
+pub enum HttpRedirectDecide {}
+
+impl Request for HttpRedirectDecide {
+    type Params = HttpRedirectDecideParams;
+    type Output<'a> = HttpRedirectDecision;
+}
+
+impl Forward for HttpRedirectDecide {
+    fn forward<V, W, B>(
+        io: Io<V>,
+        ask: Self::Params,
+        answer: Answer<'_, W, B>,
+    ) -> impl Future<Output = ()>
+    where
+        V: Yields<Self>,
+        W: Yields<Self>,
+        B: HostBuffers,
+    {
+        forward::owned::<Self, _, _, _, _>(io, ask, answer)
+    }
+}
+
+/// The HTTP requests reply owned values: a layer passes them down as
+/// they are, and a host fails them with a network error.
+macro_rules! http_request_owned {
+    ($($q:ty),* $(,)?) => {
+        $(
+            impl Forward for $q {
+                fn forward<V, W, B>(
+                    io: Io<V>,
+                    ask: Self::Params,
+                    answer: Answer<'_, W, B>,
+                ) -> impl Future<Output = ()>
+                where
+                    V: Yields<Self>,
+                    W: Yields<Self>,
+                    B: HostBuffers,
+                {
+                    forward::owned::<Self, _, _, _, _>(io, ask, answer)
+                }
+            }
+
+            impl Fallible for $q {
+                type Error = NetError;
+
+                fn fail<'a>(err: NetError) -> Self::Output<'a> {
+                    Err(HttpSendError::Net(err))
+                }
+            }
+        )*
     };
+}
+
+http_request_owned!(HttpSend, HttpStreamOpen, HttpStreamRead, HttpStreamClose);
+
+/// What a streaming coroutine asks.
+pub trait HttpStreamIo:
+    Yields<HttpStreamOpen> + Yields<HttpStreamRead> + Yields<HttpStreamClose>
+{
+}
+
+impl<V> HttpStreamIo for V where
+    V: Yields<HttpStreamOpen> + Yields<HttpStreamRead> + Yields<HttpStreamClose>
+{
+}
+
+vocab! {
+    Http, HttpYield, HttpOutput {
+        Send(HttpSend),
+        StreamOpen(HttpStreamOpen),
+        StreamRead(HttpStreamRead),
+        StreamClose(HttpStreamClose),
+        RedirectDecide(HttpRedirectDecide),
+    }
+}
+
+impl HttpYield {
+    /// Sets the profile an exchange connects with
+    /// ([`HttpYield::Send`], [`HttpYield::StreamOpen`]) to `profile`,
+    /// leaving any other request as it is.
+    ///
+    /// A host serving several backends calls it on each request before
+    /// answering, with the profile of the backend whose coroutine it
+    /// runs: the coroutines of the API crates ask the default one.
+    pub fn set_profile(&mut self, profile: NetProfile) {
+        if let Self::Send(params) | Self::StreamOpen(params) = self {
+            params.profile = profile;
+        }
+    }
+}
+
+/// The future asking one HTTP request, its reply handed over as is.
+pub type HttpYielding<V, Q> = Yielding<V, Q, AsIs<<Q as Request>::Output<'static>>>;
+
+/// Sends `params.request` and receives its response, the body whole.
+pub fn http_send<V: Yields<HttpSend>>(
+    io: Io<V>,
+    params: HttpSendParams,
+) -> HttpYielding<V, HttpSend> {
+    let _ = io;
+    Yielding::new(params, |reply| reply)
+}
+
+/// Sends `params.request` and receives the head of its response.
+pub fn http_stream_open<V: Yields<HttpStreamOpen>>(
+    io: Io<V>,
+    params: HttpSendParams,
+) -> HttpYielding<V, HttpStreamOpen> {
+    let _ = io;
+    Yielding::new(params, |reply| reply)
+}
+
+/// Reads the next piece of the body of `stream`, `None` once it ended.
+pub fn http_stream_read<V: Yields<HttpStreamRead>>(
+    io: Io<V>,
+    stream: HttpStream,
+) -> HttpYielding<V, HttpStreamRead> {
+    let _ = io;
+    Yielding::new(stream, |reply| reply)
+}
+
+/// Ends `stream` before its body did.
+pub fn http_stream_close<V: Yields<HttpStreamClose>>(
+    io: Io<V>,
+    stream: HttpStream,
+) -> HttpYielding<V, HttpStreamClose> {
+    let _ = io;
+    Yielding::new(stream, |reply| reply)
+}
+
+/// Asks the host to decide the redirect `params` describes.
+pub fn http_redirect_decide<V: Yields<HttpRedirectDecide>>(
+    io: Io<V>,
+    params: HttpRedirectDecideParams,
+) -> HttpYielding<V, HttpRedirectDecide> {
+    let _ = io;
+    Yielding::new(params, |reply| reply)
+}
+
+/// The exchange to send after `response`, the response to `sent`: the
+/// next one when `response` is a redirect its host decides to follow,
+/// `None` when `response` is the answer.
+///
+/// A request of a safe method (`GET`, `HEAD`, `OPTIONS`, `TRACE`,
+/// `PROPFIND`, `REPORT`) answered with a redirect (a 301, 302, 303, 307
+/// or 308 whose location resolves, [`HttpRedirect::from_response`]) asks
+/// [`HttpRedirectDecide`], proposing what `proposed` gives for it. Any
+/// other method never asks and never follows, idempotent or not, so that
+/// a request changing the server's state is never sent again elsewhere.
+/// A redirect from `https` to any other scheme never asks and never
+/// follows either, whatever the host would decide: the next request, its
+/// credentials or its body would leave in clear.
+///
+/// The next exchange is `sent` to the redirect target, its method and
+/// body kept, its `Host` regenerated from the target, and its
+/// `Authorization` and `Cookie` kept only on
+/// [`HttpRedirectDecision::FollowWithAuth`]. The caller bounds the
+/// redirects it follows: past its bound, it calls this no more.
+pub async fn http_redirect_follow<V: Yields<HttpRedirectDecide>>(
+    io: Io<V>,
+    sent: &HttpSendParams,
+    response: &HttpResponse,
+    proposed: impl FnOnce(&HttpRedirect) -> HttpRedirectDecision,
+) -> Option<HttpSendParams> {
+    let request = &sent.request;
+    let redirect = HttpRedirect::from_response(&request.url, response)?;
+
+    if !HTTP_SAFE_METHODS.contains(&request.method.as_str()) {
+        debug!("never follow the redirect of a {} request", request.method);
+        return None;
+    }
+
+    if request.url.scheme() == "https" && redirect.url.scheme() != "https" {
+        debug!("never follow a redirect leaving https");
+        return None;
+    }
+
+    let params = HttpRedirectDecideParams {
+        status: response.status,
+        method: request.method.clone(),
+        from: request.url.clone(),
+        to: redirect.url.clone(),
+        same_origin: redirect.same_origin,
+        proposed: proposed(&redirect),
+    };
+
+    let with_auth = match http_redirect_decide(io, params).await {
+        HttpRedirectDecision::Stop => {
+            debug!("redirect not followed");
+            return None;
+        }
+        HttpRedirectDecision::FollowWithoutAuth => false,
+        HttpRedirectDecision::FollowWithAuth => true,
+    };
+
+    debug!("follow redirect {}", *response.status);
+    trace!("redirect to {}", HttpUrlLog(redirect.url.as_str()));
+
+    let mut next = sent.clone();
+    next.request.url = redirect.url;
+    next.request.headers.retain(|(name, _)| {
+        let credential =
+            name.eq_ignore_ascii_case(HTTP_AUTHORIZATION) || name.eq_ignore_ascii_case(HTTP_COOKIE);
+        !name.eq_ignore_ascii_case(HTTP_HOST) && (with_auth || !credential)
+    });
+
+    Some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{error::Error, fmt};
+
+    use alloc::{boxed::Box, format, string::ToString, sync::Arc, vec, vec::Vec};
+
+    use io_net::{NetError, connect::NetProfile};
+    use url::Url;
+
+    use crate::{
+        client::error::HttpClientError,
+        coroutine::*,
+        rfc1945::send::Http10SendError,
+        rfc8615::well_known::HttpWellKnownError,
+        rfc9110::{
+            request::{HttpRequest, HttpRequestError},
+            status::HttpStatusCode,
+        },
+        rfc9112::{
+            chunk::Http11ChunksReadError, chunk_stream::Http11ChunksReadStreamError,
+            read_headers::Http11HeadersReadError, send::Http11SendError,
+        },
+    };
+
+    #[derive(Debug)]
+    struct PlatformError;
+
+    impl fmt::Display for PlatformError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("platform failure")
+        }
+    }
+
+    impl Error for PlatformError {}
+
+    #[derive(Debug)]
+    enum ApiError {
+        Status(u16),
+        Client(HttpClientError),
+    }
+
+    impl fmt::Display for ApiError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Status(status) => write!(f, "API status {status}"),
+                Self::Client(_) => f.write_str("API call failed"),
+            }
+        }
+    }
+
+    impl Error for ApiError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Status(_) => None,
+                Self::Client(err) => Some(err),
+            }
+        }
+    }
+
+    fn params() -> HttpSendParams {
+        HttpSendParams::new(HttpRequest::get(Url::parse("http://example.com/").unwrap()))
+    }
+
+    /// A redirect from `http://example.com/` to `to`, proposing
+    /// `proposed`.
+    fn decide(to: &str, proposed: HttpRedirectDecision) -> HttpRedirectDecideParams {
+        HttpRedirectDecideParams {
+            status: HttpStatusCode(302),
+            method: "GET".into(),
+            from: Url::parse("http://example.com/").unwrap(),
+            to: Url::parse(to).unwrap(),
+            same_origin: false,
+            proposed,
+        }
+    }
+
+    /// Every refusal reads as refused, every failure of the exchange
+    /// does not, whoever answered.
+    #[test]
+    fn is_refused_tells_a_refusal_from_a_failure() {
+        let refused = [
+            HttpSendError::UrlUnsupportedScheme("ftp".into()),
+            HttpSendError::UrlMissingHost,
+            HttpSendError::UnknownStream(HttpStream(1)),
+            HttpSendError::Send(Http11SendError::InvalidRequest(
+                HttpRequestError::InvalidMethod("GE T".into()),
+            )),
+        ];
+
+        for err in &refused {
+            assert!(err.is_refused(), "{err:?}");
+        }
+
+        let failed = [
+            HttpSendError::Connect(NetError::TimedOut),
+            HttpSendError::Net(NetError::Eof),
+            HttpSendError::Net(NetError::Interrupted),
+            HttpSendError::Send(Http11SendError::Eof),
+            HttpSendError::Send(Http11SendError::BodyTooLarge(1)),
+        ];
+
+        for err in &failed {
+            assert!(!err.is_refused(), "{err:?}");
+        }
+    }
+
+    /// The URLs of a redirect to decide print redacted.
+    #[test]
+    fn redirect_decide_params_debug_redacts_the_urls() {
+        let to = "https://alice:hunter2@other.example/?token=s3cr3t";
+        let mut params = decide(to, HttpRedirectDecision::Stop);
+        params.from = Url::parse("https://example.com/?code=abc123").unwrap();
+
+        let debug = format!("{params:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(!debug.contains("abc123"), "{debug}");
+        assert!(debug.contains("other.example"), "{debug}");
+    }
+
+    #[test]
+    fn set_profile_stamps_the_exchanges_only() {
+        let profile = NetProfile(3);
+        let decision = HttpRedirectDecision::Stop;
+
+        let mut asks = [
+            HttpYield::Send(params()),
+            HttpYield::StreamOpen(params()),
+            HttpYield::StreamRead(HttpStream(1)),
+            HttpYield::StreamClose(HttpStream(1)),
+            HttpYield::RedirectDecide(decide("http://other.example/", decision)),
+        ];
+
+        for ask in &mut asks {
+            ask.set_profile(profile);
+        }
+
+        let [HttpYield::Send(send), HttpYield::StreamOpen(open), ..] = &asks else {
+            unreachable!();
+        };
+
+        assert_eq!(send.profile, profile);
+        assert_eq!(open.profile, profile);
+        assert!(matches!(asks[2], HttpYield::StreamRead(HttpStream(1))));
+        assert!(matches!(asks[3], HttpYield::StreamClose(HttpStream(1))));
+    }
+
+    /// The walk finds the failure of the exchange wherever it lies in the
+    /// chain, behind an [`HttpClientError`] too, and nothing for a refusal
+    /// or a chain without an exchange.
+    #[test]
+    fn http_send_error_finds_a_failure_never_a_refusal() {
+        let lost = || HttpSendError::Net(NetError::Eof);
+        let refused = || HttpSendError::UrlMissingHost;
+        let client = |err| ApiError::Client(HttpClientError::Send(err));
+
+        let found: [&(dyn Error + 'static); 3] =
+            [&lost(), &client(lost()), &HttpWellKnownError::Send(lost())];
+
+        for err in found {
+            let send = http_send_error(err);
+            assert!(matches!(send, Some(HttpSendError::Net(_))), "{err:?}");
+        }
+
+        let none: [&(dyn Error + 'static); 5] = [
+            &refused(),
+            &client(refused()),
+            &ApiError::Status(500),
+            &HttpClientError::StreamingNotChunked(200),
+            &NetError::Eof,
+        ];
+
+        for err in none {
+            assert!(http_send_error(err).is_none(), "{err:?}");
+        }
+
+        assert!(HttpClientError::Send(lost()).http_send_error().is_some());
+        assert!(HttpClientError::Send(refused()).http_send_error().is_none());
+    }
+
+    /// Each message of a chain says its own level once: none repeats the
+    /// message of the error its `source` returns (GUIDELINES crate-009).
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let failed = || NetError::Failed(Arc::new(PlatformError));
+        let invalid = || HttpRequestError::InvalidMethod("G T".into());
+        let chunks = || Http11ChunksReadError::Net(failed());
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(HttpSendError::Connect(failed())),
+            Box::new(HttpSendError::Net(failed())),
+            Box::new(HttpSendError::Send(Http11SendError::ReadChunks(chunks()))),
+            Box::new(Http11SendError::Net(failed())),
+            Box::new(Http11SendError::ReadChunks(chunks())),
+            Box::new(Http11SendError::InvalidRequest(invalid())),
+            Box::new(Http10SendError::Net(failed())),
+            Box::new(Http10SendError::InvalidRequest(invalid())),
+            Box::new(Http11HeadersReadError::Net(failed())),
+            Box::new(Http11ChunksReadStreamError::Net(failed())),
+            Box::new(HttpWellKnownError::Send(HttpSendError::Net(failed()))),
+            Box::new(HttpClientError::Send(HttpSendError::Connect(failed()))),
+        ];
+
+        for err in errors {
+            let mut cur: Option<&dyn Error> = Some(err.as_ref());
+            let mut chain = Vec::new();
+
+            while let Some(err) = cur {
+                chain.push(err.to_string());
+                cur = err.source();
+            }
+
+            for pair in chain.windows(2) {
+                assert!(!pair[0].contains(&pair[1]), "{chain:#?}");
+            }
+        }
+    }
 }

@@ -13,23 +13,21 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Feature matrix
 
-io-http follows the standard three-layer split, plus a vendored switch compiling the TLS dependencies from source:
+io-http builds no host and has no `std` feature: the commands run on the application's catalogue, whose net module picks the TLS provider. Below `client`, `connect` and `url` build alone; the tests run on two levels (GUIDELINES tests-002): unit tests in src/, the coroutines driven by hand in tests/ on the one hand driver (tests/scripted/mod.rs), and tests/proxy.rs against 3proxy in Docker; never on io-net-std, which depends on io-http.
 
 ```sh
-cargo build --no-default-features                        # coroutines only, no std leak
-cargo build --no-default-features --features client      # light client, no TLS deps
-cargo build                                              # full client (rustls-ring by default)
-cargo build --no-default-features --features rustls-aws  # full client, aws-lc-rs crypto
-cargo build --no-default-features --features native-tls  # full client, platform TLS
-cargo build --features vendored                          # vendored TLS dependencies
+cargo build --no-default-features                    # vocabulary only
+cargo build --no-default-features --features connect # head reader and CONNECT, no URL parser
+cargo build                                          # coroutines, layer and commands
 ```
 
 ## Examples
 
-Two examples pump the coroutines themselves and need no cargo feature; the last one uses the full client and requires the default TLS feature:
+Two examples pump the coroutines themselves (`std_http10`, `tokio_http11`); `std_http11` and `tokio_client` run the commands on a catalogue whose net module they write, blocking with rustls and on tokio with tokio-rustls:
 
 ```sh
 URL=http://example.com/ cargo run --example std_http10
 URL=https://example.com/ cargo run --example tokio_http11
+URL=https://example.com/ cargo run --example tokio_client
 URL=https://example.com/ cargo run --example std_http11
 ```

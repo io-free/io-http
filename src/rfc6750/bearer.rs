@@ -1,3 +1,5 @@
+//! # Bearer token
+//!
 //! OAuth 2.0 Bearer token usage: tokens are transmitted as-is in the
 //! `Authorization` request header ([RFC 6750 §2.1]).
 //!
@@ -16,27 +18,37 @@
 //!
 //! [RFC 6750 §2.1]: https://www.rfc-editor.org/rfc/rfc6750#section-2.1
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{format, string::String};
 
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 
 /// Failure causes when parsing a `Bearer` authorization value.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum HttpAuthBearerError {
     /// The value does not start with the bearer scheme prefix.
-    #[error("Missing `Bearer ` prefix in Authorization value")]
     MissingPrefix,
 }
+
+impl fmt::Display for HttpAuthBearerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrefix => f.write_str("Missing `Bearer ` prefix in Authorization value"),
+        }
+    }
+}
+
+impl Error for HttpAuthBearerError {}
 
 /// OAuth 2.0 Bearer token; redacted in [`fmt::Debug`], zeroed on drop.
 ///
 /// It has no [`fmt::Display`], so that no message prints the token:
 ///
 /// ```compile_fail
-/// let token = io_http::rfc6750::bearer::HttpAuthBearer::new("abc123");
+/// use io_http::rfc6750::bearer::HttpAuthBearer;
+///
+/// let token = HttpAuthBearer::new("abc123");
 /// println!("{token}");
 /// ```
 #[derive(Clone)]

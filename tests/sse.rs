@@ -1,93 +1,101 @@
-//! Tests for the W3C Server-Sent Events client.
+//! # Server-Sent Events
 //!
-//! Drives [`HttpClientStd::send_streaming`] against a mock
-//! `Read + Write` stream that replays a pre-crafted response.
+//! [`SseStream`] opened and read through an [`HttpLayer`], driven by hand:
+//! each network request answered in process by the scripted host.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "client")]
 
-use std::{
-    io::{self, Read, Write},
-    str::from_utf8,
-    sync::{Arc, Mutex},
-};
+extern crate alloc;
 
+mod scripted;
+
+use core::{future::Future, str::from_utf8};
+
+use alloc::{format, vec::Vec};
+
+use io_free::io::Io;
 use io_http::{
-    client::{HttpClientError, HttpClientStd, SseStream},
+    client::{error::HttpClientError, sse::SseStream},
+    layer::HttpLayer,
     rfc9110::request::HttpRequest,
-    rfc9112::send::Http11SendError,
-    sse::frame::{SSE_DEFAULT_MAX_LINE_LEN, SseFrameParserError},
+    sse::frame::{SSE_DEFAULT_MAX_LINE_LEN, SseFrame, SseFrameParserError},
 };
+use io_net::{Net, connect::NetEndpoint};
 use url::Url;
 
-#[derive(Clone)]
-struct MockStream {
-    inner: Arc<Mutex<MockInner>>,
-}
+use crate::scripted::{HANDLE, Run, Step, script};
 
-struct MockInner {
-    read_buf: Vec<u8>,
-    read_pos: usize,
-    written: Vec<u8>,
-}
+const NET: Io<Net> = Io::new();
 
-impl MockStream {
-    fn new(response: &[u8]) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MockInner {
-                read_buf: response.to_vec(),
-                read_pos: 0,
-                written: Vec::new(),
-            })),
-        }
-    }
-
-    fn written(&self) -> Vec<u8> {
-        self.inner.lock().unwrap().written.clone()
-    }
-}
-
-impl Read for MockStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut inner = self.inner.lock().unwrap();
-        let available = inner.read_buf.len() - inner.read_pos;
-        if available == 0 {
-            return Ok(0);
-        }
-        let n = buf.len().min(available);
-        buf[..n].copy_from_slice(&inner.read_buf[inner.read_pos..inner.read_pos + n]);
-        inner.read_pos += n;
-        Ok(n)
-    }
-}
-
-impl Write for MockStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.lock().unwrap().written.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+const HEAD: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
 
 fn request() -> HttpRequest {
-    HttpRequest::get(Url::parse("http://example.com/sse").unwrap())
-        .header("Accept", "text/event-stream")
+    let url = Url::parse("http://example.com/sse").unwrap();
+    HttpRequest::get(url).header("Accept", "text/event-stream")
 }
 
-fn open(response: &[u8]) -> (MockStream, Result<SseStream, HttpClientError>) {
-    let stream = MockStream::new(response);
-    let client = HttpClientStd::new(stream.clone());
-    let result = client.send_streaming(request());
-    (stream, result)
+fn connect() -> Step<'static> {
+    let host = "example.com".into();
+    Step::Connect(NetEndpoint::Tcp { host, port: 80 })
+}
+
+/// Opens the stream of `response` through a new layer, then runs `then`
+/// on it, the network requests answered by `steps`.
+fn open_then<T, F>(
+    response: &[u8],
+    close: bool,
+    then: impl FnOnce(SseStream, HttpLayer) -> F,
+) -> Run<Result<T, HttpClientError>>
+where
+    F: Future<Output = Result<T, HttpClientError>>,
+{
+    let mut steps = Vec::from([connect(), Step::AnyWrite, Step::Read(response)]);
+
+    if close {
+        steps.push(Step::Close(HANDLE));
+    }
+
+    let coroutine = async {
+        let mut layer = HttpLayer::default();
+        let sse = SseStream::open(NET, &mut layer, request()).await?;
+        then(sse, layer).await
+    };
+
+    script(coroutine, &steps)
+}
+
+/// Opens the stream of `body`, a chunked body after [`HEAD`], and reads
+/// it `reads` times.
+fn read(body: &str, reads: usize) -> Vec<Result<Option<SseFrame>, HttpClientError>> {
+    let response = format!("{HEAD}{body}");
+
+    let run = open_then(
+        response.as_bytes(),
+        false,
+        |mut sse, mut layer| async move {
+            let mut read = Vec::new();
+
+            for _ in 0..reads {
+                read.push(sse.read(NET, &mut layer).await);
+            }
+
+            Ok(read)
+        },
+    );
+
+    run.output.unwrap()
+}
+
+fn data(read: &Result<Option<SseFrame>, HttpClientError>) -> &str {
+    &read.as_ref().unwrap().as_ref().expect("frame").data
 }
 
 #[test]
-fn writes_request_and_parses_headers() {
-    let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-    let (mock, sse) = open(response);
-    let sse = sse.expect("send_streaming");
+fn opening_writes_the_request_and_keeps_the_head() {
+    let response = format!("{HEAD}0\r\n\r\n");
+    let run = open_then(response.as_bytes(), false, |sse, _| async { Ok(sse) });
+    let sse = run.output.unwrap();
 
     assert_eq!(*sse.response().status, 200);
     assert_eq!(
@@ -96,138 +104,71 @@ fn writes_request_and_parses_headers() {
     );
     assert!(sse.keep_alive());
 
-    let written = mock.written();
-    let written = from_utf8(&written).unwrap();
+    let written = from_utf8(&run.written).unwrap();
     assert!(written.starts_with("GET /sse HTTP/1.1\r\n"));
     assert!(written.contains("Accept: text/event-stream"));
 }
 
+/// A sized body is no event stream; read whole, its connection is kept.
 #[test]
-fn skips_interim_response() {
-    let response = b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nB\r\ndata: one\n\n\r\n0\r\n\r\n";
-    let (_mock, sse) = open(response);
-    let mut sse = sse.expect("send_streaming");
-
-    assert_eq!(*sse.response().status, 200);
-    assert_eq!(sse.next_frame().unwrap().expect("frame").data, "one");
-}
-
-#[test]
-fn rejects_invalid_request_before_writing() {
-    let stream = MockStream::new(b"");
-    let client = HttpClientStd::new(stream.clone());
-    let request = request().header("X-A", "1\r\nX-Injected: 2");
-
-    match client.send_streaming(request) {
-        Err(HttpClientError::Http11Send(Http11SendError::InvalidRequest(_))) => {}
-        Err(err) => panic!("unexpected error: {err:?}"),
-        Ok(_) => panic!("expected InvalidRequest"),
-    }
-
-    assert!(stream.written().is_empty());
-}
-
-#[test]
-fn rejects_non_chunked_response() {
+fn opening_refuses_a_sized_response() {
     let response =
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n";
-    let (_mock, sse) = open(response);
+    let run = open_then(response, false, |sse, _| async { Ok(sse) });
 
-    match sse {
+    match run.output {
         Err(HttpClientError::StreamingNotChunked(code)) => assert_eq!(code, 200),
         Err(err) => panic!("unexpected error: {err:?}"),
         Ok(_) => panic!("expected StreamingNotChunked"),
     }
 }
 
+/// The layer streams a `gzip, chunked` body still compressed: the event
+/// parser cannot read it, and its connection is closed.
 #[test]
-fn single_event_frame() {
-    let body = "13\r\ndata: hello world\n\n\r\n0\r\n\r\n";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
-    );
-    let (_mock, sse) = open(response.as_bytes());
-    let mut sse = sse.unwrap();
+fn opening_refuses_a_compressed_chunked_response_and_closes_it() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+    let run = open_then(response, true, |sse, _| async { Ok(sse) });
 
-    let frame = sse.next_frame().unwrap().expect("frame");
-    assert_eq!(frame.data, "hello world");
+    match run.output {
+        Err(HttpClientError::StreamingNotChunked(code)) => assert_eq!(code, 200),
+        Err(err) => panic!("unexpected error: {err:?}"),
+        Ok(_) => panic!("expected StreamingNotChunked"),
+    }
+}
 
-    assert!(sse.next_frame().unwrap().is_none());
+/// Once the body ended, every read gives nothing.
+#[test]
+fn reading_gives_the_event_then_nothing() {
+    let read = read("13\r\ndata: hello world\n\n\r\n0\r\n\r\n", 3);
+
+    assert_eq!(data(&read[0]), "hello world");
+    assert!(read[1].as_ref().unwrap().is_none());
+    assert!(read[2].as_ref().unwrap().is_none());
 }
 
 #[test]
-fn multiple_events_across_chunks() {
-    let body = "B\r\ndata: one\n\n\r\nB\r\ndata: two\n\n\r\n0\r\n\r\n";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
-    );
-    let (_mock, sse) = open(response.as_bytes());
-    let sse = sse.unwrap();
+fn reading_goes_on_across_body_pieces() {
+    let read = read("B\r\ndata: one\n\n\r\nB\r\ndata: two\n\n\r\n0\r\n\r\n", 3);
 
-    let frames: Vec<_> = sse.collect::<Result<Vec<_>, _>>().unwrap();
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].data, "one");
-    assert_eq!(frames[1].data, "two");
+    assert_eq!(data(&read[0]), "one");
+    assert_eq!(data(&read[1]), "two");
+    assert!(read[2].as_ref().unwrap().is_none());
 }
 
+/// A parser error ends the stream: the next read gives nothing.
 #[test]
-fn one_event_split_across_two_chunks() {
-    let body = "7\r\ndata: h\r\nC\r\nello world\n\n\r\n0\r\n\r\n";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
-    );
-    let (_mock, sse) = open(response.as_bytes());
-    let mut sse = sse.unwrap();
-
-    let frame = sse.next_frame().unwrap().expect("frame");
-    assert_eq!(frame.data, "hello world");
-}
-
-#[test]
-fn event_with_id_and_type() {
-    let body = "1E\r\nevent: state\nid: 42\ndata: ok\n\n\r\n0\r\n\r\n";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
-    );
-    let (_mock, sse) = open(response.as_bytes());
-    let mut sse = sse.unwrap();
-
-    let frame = sse.next_frame().unwrap().expect("frame");
-    assert_eq!(frame.event.as_deref(), Some("state"));
-    assert_eq!(frame.id.as_deref(), Some("42"));
-    assert_eq!(frame.data, "ok");
-    assert_eq!(sse.last_event_id(), Some("42"));
-}
-
-#[test]
-fn comment_lines_are_skipped() {
-    let body = "E\r\n: keep-alive\n\n\r\nA\r\ndata: hi\n\n\r\n0\r\n\r\n";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
-    );
-    let (_mock, sse) = open(response.as_bytes());
-    let mut sse = sse.unwrap();
-
-    let frame = sse.next_frame().unwrap().expect("frame");
-    assert_eq!(frame.data, "hi");
-}
-
-#[test]
-fn err_on_line_over_limit() {
+fn reading_a_line_over_the_limit_ends_the_stream() {
     let line = "a".repeat(SSE_DEFAULT_MAX_LINE_LEN + 1);
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{line}\r\n0\r\n\r\n",
-        line.len()
-    );
-    let (_mock, sse) = open(response.as_bytes());
-    let mut sse = sse.unwrap();
+    let body = format!("{:X}\r\n{line}\r\n0\r\n\r\n", line.len());
+    let read = read(&body, 2);
 
-    match sse.next_frame() {
+    match &read[0] {
         Err(HttpClientError::SseFrameParser(SseFrameParserError::LineTooLarge(len))) => {
-            assert_eq!(len, SSE_DEFAULT_MAX_LINE_LEN)
+            assert_eq!(*len, SSE_DEFAULT_MAX_LINE_LEN)
         }
         other => panic!("expected LineTooLarge, got {other:?}"),
     }
 
-    assert!(sse.next_frame().unwrap().is_none());
+    assert!(read[1].as_ref().unwrap().is_none());
 }

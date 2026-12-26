@@ -1,36 +1,66 @@
+//! # HTTP request
+//!
 //! HTTP request type ([RFC 9110 §9]).
 //!
 //! [RFC 9110 §9]: https://www.rfc-editor.org/rfc/rfc9110#section-9
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
-use thiserror::Error;
 use url::Url;
 
-use crate::rfc9110::headers::{HTTP_TRANSFER_ENCODING, HttpHeadersDebug};
+use crate::{
+    rfc3986::redact::UrlDebug,
+    rfc9110::headers::{HTTP_TRANSFER_ENCODING, HttpHeadersDebug},
+};
 
 /// Failure causes when serialising an [`HttpRequest`].
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HttpRequestError {
     /// The method is not a token.
-    #[error("HTTP serialize request failed: invalid method {0:?}")]
     InvalidMethod(String),
     /// A header name is not a token.
-    #[error("HTTP serialize request failed: invalid header name {0:?}")]
     InvalidHeaderName(String),
     /// The value of the named header holds a CR, a LF or a NUL.
-    #[error("HTTP serialize request failed: invalid value for header `{0}`")]
     InvalidHeaderValue(String),
     /// The request sets a transfer encoding, when its body is always
     /// sent with its content length.
-    #[error("HTTP serialize request failed: transfer encoding not supported")]
     UnsupportedTransferEncoding,
 }
+
+impl fmt::Display for HttpRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMethod(method) => {
+                write!(
+                    f,
+                    "HTTP serialize request failed: invalid method {method:?}"
+                )
+            }
+            Self::InvalidHeaderName(name) => {
+                write!(
+                    f,
+                    "HTTP serialize request failed: invalid header name {name:?}"
+                )
+            }
+            Self::InvalidHeaderValue(name) => {
+                write!(
+                    f,
+                    "HTTP serialize request failed: invalid value for header `{name}`"
+                )
+            }
+            Self::UnsupportedTransferEncoding => {
+                f.write_str("HTTP serialize request failed: transfer encoding not supported")
+            }
+        }
+    }
+}
+
+impl Error for HttpRequestError {}
 
 /// An outgoing HTTP request.
 #[derive(Clone)]
@@ -111,43 +141,6 @@ impl fmt::Debug for HttpRequest {
     }
 }
 
-/// Debug view of a URL: no userinfo, no query value, no fragment.
-struct UrlDebug<'a>(&'a Url);
-
-impl fmt::Debug for UrlDebug<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let url = self.0;
-
-        write!(f, "\"{}://", url.scheme())?;
-
-        if !url.username().is_empty() || url.password().is_some() {
-            f.write_str("[REDACTED]@")?;
-        }
-
-        f.write_str(url.host_str().unwrap_or_default())?;
-
-        if let Some(port) = url.port() {
-            write!(f, ":{port}")?;
-        }
-
-        f.write_str(url.path())?;
-
-        let pairs = url.query().into_iter().flat_map(|query| query.split('&'));
-
-        for (n, pair) in pairs.enumerate() {
-            f.write_str(if n == 0 { "?" } else { "&" })?;
-
-            // NOTE: a pair without `=` may be a bare secret
-            match pair.split_once('=') {
-                Some((name, _)) => write!(f, "{name}=[REDACTED]")?,
-                None => f.write_str("[REDACTED]")?,
-            }
-        }
-
-        f.write_str("\"")
-    }
-}
-
 /// Whether `s` is a token.
 ///
 /// Refs: <https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2>
@@ -156,7 +149,7 @@ fn is_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_tchar)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "url"))]
 mod tests {
     use alloc::format;
 
@@ -234,5 +227,46 @@ mod tests {
             debug.contains("url: \"http://example.com/a/b\","),
             "got {debug}"
         );
+    }
+
+    fn with(method: &str, headers: &[(&str, &str)]) -> HttpRequest {
+        let mut request = HttpRequest::get(Url::parse("http://example.com/").unwrap());
+        request.method = method.into();
+
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+
+        request
+    }
+
+    #[test]
+    fn validate_refuses_a_header_name_not_token() {
+        for name in ["", "X A", "X-A:", "X-A\r\nX-Injected", "X-\u{e9}"] {
+            match with("GET", &[(name, "1")]).validate() {
+                Err(HttpRequestError::InvalidHeaderName(got)) => assert_eq!(got, name),
+                other => panic!("expected InvalidHeaderName for {name:?}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_method_not_token() {
+        for method in ["", "GET /x HTTP/1.1\r\nX-Injected: 2\r\n\r\nGET", "G ET"] {
+            match with(method, &[]).validate() {
+                Err(HttpRequestError::InvalidMethod(got)) => assert_eq!(got, method),
+                other => panic!("expected InvalidMethod for {method:?}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_request_transfer_encoding() {
+        let request = with("POST", &[("Transfer-Encoding", "chunked")]);
+
+        match request.validate() {
+            Err(HttpRequestError::UnsupportedTransferEncoding) => {}
+            other => panic!("expected UnsupportedTransferEncoding, got: {other:?}"),
+        }
     }
 }
